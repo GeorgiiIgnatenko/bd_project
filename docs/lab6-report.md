@@ -576,6 +576,196 @@ PYCODE
 большинство, majority-запись станет недоступной. Это объяснение устройства
 трёхузлового набора, эксперимент потери двух узлов в выбранные пункты не входит.
 
+### Ручной опыт — самому остановить primary и проверить работу
+
+Этот порядок выполняется **в одном терминале из корня проекта**. Ты сам
+решаешь, когда остановить узел, сделать запись и вернуть его. Отдельный
+проект `bd-news-lab6-manual` сохраняет данные между командами.
+
+**Шаг 1. Один раз подготовить настройки подключения.**
+Автоматический verify создаёт временные настройки и удаляет их в конце.
+Для ручного показа сохраняем отдельные настройки в игнорируемом каталоге.
+Пароли генерируются автоматически и не печатаются.
+
+<!-- manual: prepare -->
+```sh
+python3 - <<'PY'
+import base64
+import os
+from pathlib import Path
+import secrets
+root = Path.cwd()
+directory = root/'.secrets/lab6-manual'
+directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+artifacts = root/'artifacts/lab6/manual'
+artifacts.mkdir(parents=True, exist_ok=True)
+environment = directory/'.env'
+if environment.exists():
+    print('Настройки уже есть, используем прежние')
+else:
+    keyfile = directory/'mongo-keyfile'
+    keyfile.write_text(base64.b64encode(secrets.token_bytes(512)).decode())
+    keyfile.chmod(0o600)
+    settings = {
+        'MONGO_REPLICA_SET':'rs0', 'MONGO_ROOT_USERNAME':'lab6_root',
+        'MONGO_ROOT_PASSWORD':secrets.token_hex(24), 'MONGO_APP_DATABASE':'lab6_check',
+        'MONGO_APP_USERNAME':'lab6_app', 'MONGO_APP_PASSWORD':secrets.token_hex(24),
+        'MONGO_ANALYST_USERNAME':'lab6_analyst', 'MONGO_ANALYST_PASSWORD':secrets.token_hex(24),
+        'MONGO_KEYFILE_PATH':str(keyfile), 'LAB6_ARTIFACTS':str(artifacts),
+        'LAB6_UID':str(os.getuid()), 'LAB6_GID':str(os.getgid()),
+    }
+    environment.write_text('\n'.join(f'{key}={value}' for key,value in settings.items())+'\n')
+    environment.chmod(0o600)
+    print('Настройки ручного стенда созданы')
+PY
+```
+
+**Шаг 2. Определить короткую команду dc и поднять узлы.**
+Функция только подставляет путь настроек, Compose-файл и имя проекта.
+Дальнейшие `dc stop` и `dc start` — обычные команды Docker Compose.
+
+<!-- manual: up -->
+```sh
+dc() {
+  docker compose --env-file .secrets/lab6-manual/.env \
+    -f mongo/lab6/compose.yaml -p bd-news-lab6-manual "$@"
+}
+dc build client
+dc up -d --wait --wait-timeout 180 mongo1 mongo2 mongo3
+```
+
+При **первом создании** стенда выполнить инициализацию. Она создаёт rs0,
+коллекции, пользователей и исходные документы. При продолжении опыта на
+сохранённых томах этот шаг пропускается, потому что схема уже существует.
+
+<!-- manual: initialize -->
+```sh
+dc run --rm --no-deps rs-init
+```
+
+**Шаг 3. Узнать, какой узел сейчас primary.**
+
+<!-- manual: status-before -->
+```sh
+dc run --rm --no-deps rs-init /scripts/root-client.sh --file /scripts/status.js
+LAB6_PRIMARY=$(dc run --rm --no-deps --entrypoint python client -c 'from common import connect; c=connect(); print(c.admin.command("hello")["primary"].split(":")[0]); c.close()')
+printf 'Будем останавливать %s\n' "$LAB6_PRIMARY"
+```
+
+В выводе ищем один PRIMARY и два SECONDARY. Переменная LAB6_PRIMARY сохраняет
+имя именно текущего primary, например mongo1. Она понадобится для возврата
+того же узла после выборов.
+
+**Шаг 4. До остановки записать контрольный документ.**
+Запись идёт через пользователя приложения с majority. Upsert позволяет
+повторить опыт с тем же именем маркера.
+
+<!-- manual: write-before -->
+```sh
+dc run --rm --no-deps -T --entrypoint python client - <<'PY'
+from datetime import datetime, timezone
+from common import connect, database
+with connect() as client:
+    db = database(client)
+    db.replication_probe.update_one({'marker':'manual-before'}, {'$set':{
+        'createdAt':datetime.now(timezone.utc), 'writer':'lab6_app'}}, upsert=True)
+    print('Записали до остановки', db.replication_probe.find_one({'marker':'manual-before'}))
+PY
+```
+
+**Шаг 5. Самостоятельно остановить primary.**
+
+<!-- manual: stop -->
+```sh
+dc stop -t 10 "$LAB6_PRIMARY"
+dc ps --all
+```
+
+У остановленного сервиса будет состояние Exited, остальные два продолжают
+работать. Теперь снова запрашиваем состояние Replica Set.
+
+<!-- manual: status-after -->
+```sh
+dc run --rm --no-deps rs-init /scripts/root-client.sh --file /scripts/status.js
+```
+
+Ожидаем PRIMARY у другого узла. Выборы могут занять несколько секунд.
+Если клиент ещё не смог подключиться, подожди и повтори именно эту команду.
+
+**Шаг 6. Проверить чтение старого документа и новую запись.**
+
+<!-- manual: write-after -->
+```sh
+dc run --rm --no-deps -T --entrypoint python client - <<'PY'
+from datetime import datetime, timezone
+from common import connect, database
+with connect() as client:
+    db = database(client)
+    print('Теперь primary', client.admin.command('hello')['primary'])
+    before = db.replication_probe.find_one({'marker':'manual-before'})
+    if before is None:
+        raise RuntimeError('Документ до остановки потерян')
+    print('Прочитали прежнюю запись', before)
+    db.replication_probe.update_one({'marker':'manual-after'}, {'$set':{
+        'createdAt':datetime.now(timezone.utc), 'writer':'lab6_app'}}, upsert=True)
+    after = db.replication_probe.find_one({'marker':'manual-after'})
+    if after is None:
+        raise RuntimeError('Новая запись не читается')
+    print('Записали и прочитали после остановки', after)
+PY
+```
+
+Именно этот результат показывает, что при выключенном прежнем primary
+приложение сохранило возможность читать и записывать. Выведенное имя нового
+primary должно отличаться от имени в LAB6_PRIMARY.
+
+**Шаг 7. Вернуть остановленный узел.**
+
+<!-- manual: start -->
+```sh
+dc start "$LAB6_PRIMARY"
+dc run --rm --no-deps rs-init /scripts/root-client.sh --file /scripts/status.js
+```
+
+Вернувшийся участник догоняет репликацию. Дождись PRIMARY/SECONDARY у всех
+трёх, повторяя команду состояния. Из-за priority=2 mongo1 впоследствии
+может снова стать primary.
+
+**Шаг 8. Прочитать документы с каждого узла отдельно.**
+Здесь directConnection нужен для явного выбора проверяемого участника.
+
+<!-- manual: read-each -->
+```sh
+dc run --rm --no-deps -T --entrypoint python client - <<'PY'
+from pymongo import ReadPreference
+from common import connect, database
+for host in ('mongo1:27017','mongo2:27017','mongo3:27017'):
+    with connect(host) as client:
+        db = database(client).with_options(read_preference=ReadPreference.SECONDARY_PREFERRED)
+        rows = list(db.replication_probe.find(
+            {'marker':{'$in':['manual-before','manual-after']}}, {'_id':0}).sort('marker',1))
+        print(host, rows)
+        if [row['marker'] for row in rows] != ['manual-after','manual-before']:
+            raise RuntimeError('Узел ещё не получил оба документа, проверь состояние и повтори чтение')
+PY
+```
+
+На каждом узле должны быть оба маркера. Документ manual-after был записан,
+когда прежний primary был выключен. Его появление на возвращённом узле
+демонстрирует получение пропущенных данных. При повторном опыте сравни
+также createdAt у manual-after на всех узлах с новым значением из шага 6.
+
+**Шаг 9. Закончить показ.**
+
+<!-- manual: down -->
+```sh
+dc down
+```
+
+Тома и настройки сохраняются. Для следующего показа снова определи функцию
+из шага 2, подними узлы, пропусти первичную инициализацию и продолжи с шага 3.
+
+
 ## 12. Обязательное — read concern, write concern, read preference
 
 Эти три настройки отвечают на разные вопросы.
